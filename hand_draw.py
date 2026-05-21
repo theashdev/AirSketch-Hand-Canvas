@@ -58,21 +58,54 @@ class HandState:
     clear_flash_until: float = 0.0
 
     def __post_init__(self):
+        """
+        Ensure `shake_positions` is initialized as a deque for recent shake samples.
+        
+        If `shake_positions` is None, sets it to a collections.deque with a maximum length of 12 to store recent (timestamp, x, y) samples for shake-detection.
+        """
         if self.shake_positions is None:
             self.shake_positions = deque(maxlen=12)
 
 
 def distance(a, b):
+    """
+    Compute Euclidean distance between two points that expose `.x` and `.y` attributes.
+    
+    Parameters:
+        a: An object with numeric `x` and `y` attributes for the first point.
+        b: An object with numeric `x` and `y` attributes for the second point.
+    
+    Returns:
+        float: Euclidean distance between `a` and `b`.
+    """
     return math.hypot(a.x - b.x, a.y - b.y)
 
 
 def fingers_extended(landmarks):
+    """
+    Determine which of the four fingers (index, middle, ring, pinky) are extended.
+    
+    Parameters:
+        landmarks (Sequence): Sequence of hand landmark objects with a `.y` attribute (normalized vertical coordinates).
+    
+    Returns:
+        list[bool]: Four booleans indicating if each finger is extended (`True` if the tip's y coordinate is less than its pip's y coordinate), in order: index, middle, ring, pinky.
+    """
     tips = [8, 12, 16, 20]
     pips = [6, 10, 14, 18]
     return [landmarks[tip].y < landmarks[pip].y for tip, pip in zip(tips, pips)]
 
 
 def is_drawing_pose(landmarks):
+    """
+    Determine whether the hand landmarks indicate the drawing pose: index finger extended, middle/ring/pinky folded, and the thumb is sufficiently separated from the index tip (not pinching).
+    
+    Parameters:
+        landmarks (Sequence): Sequence of hand landmark objects (MediaPipe-style) where indices 4 and 8 are the thumb tip and index tip respectively; coordinates are normalized.
+    
+    Returns:
+        bool: `true` if the index finger is extended while middle, ring, and pinky are not, and the thumb-index distance is greater than 0.055 (normalized), `false` otherwise.
+    """
     index, middle, ring, pinky = fingers_extended(landmarks)
     thumb_tip = landmarks[4]
     index_tip = landmarks[8]
@@ -84,11 +117,29 @@ def is_drawing_pose(landmarks):
 
 
 def is_open_hand(landmarks):
+    """
+    Determine whether the detected hand is open (at least three tracked fingers extended).
+    
+    Parameters:
+        landmarks: Iterable of landmark objects (MediaPipe-style) where each landmark exposes `.x` and `.y` coordinates; the function inspects index, middle, ring, and pinky finger landmarks.
+    
+    Returns:
+        True if at least three of the four tracked fingers (index, middle, ring, pinky) are extended, False otherwise.
+    """
     extended = fingers_extended(landmarks)
     return sum(extended) >= 3
 
 
 def palm_center(landmarks):
+    """
+    Compute the palm center and return its position in canvas pixel coordinates.
+    
+    Parameters:
+        landmarks (Sequence): Iterable of landmark objects with normalized `.x` and `.y` attributes (0..1).
+    
+    Returns:
+        (x, y) (tuple[int, int]): Integer canvas coordinates of the averaged palm center scaled by CANVAS_WIDTH and CANVAS_HEIGHT.
+    """
     palm_points = [landmarks[index] for index in (0, 5, 9, 13, 17)]
     x = sum(point.x for point in palm_points) / len(palm_points)
     y = sum(point.y for point in palm_points) / len(palm_points)
@@ -96,12 +147,33 @@ def palm_center(landmarks):
 
 
 def map_to_canvas(point, frame_width, frame_height):
+    """
+    Map a normalized landmark point to integer canvas pixel coordinates.
+    
+    Parameters:
+        point: An object with normalized `x` and `y` attributes (typically in [0, 1]) representing landmark coordinates.
+        frame_width: Ignored; present for signature compatibility.
+        frame_height: Ignored; present for signature compatibility.
+    
+    Returns:
+        (x, y): A tuple of integers representing the clipped canvas coordinates (0 ≤ x < CANVAS_WIDTH, 0 ≤ y < CANVAS_HEIGHT).
+    """
     x = int(point.x * CANVAS_WIDTH)
     y = int(point.y * CANVAS_HEIGHT)
     return np.clip(x, 0, CANVAS_WIDTH - 1), np.clip(y, 0, CANVAS_HEIGHT - 1)
 
 
 def smooth_point(state, point):
+    """
+    Update the HandState's smoothed tip using exponential smoothing and return the smoothed canvas coordinates.
+    
+    Parameters:
+    	state (HandState): Mutable state object that stores and updates `smoothed_tip`.
+    	point (tuple[float, float]): Current tip position in canvas coordinates (x, y).
+    
+    Returns:
+    	(x, y) (tuple[int, int]): Smoothed tip coordinates rounded down to integers.
+    """
     if state.smoothed_tip is None:
         state.smoothed_tip = (float(point[0]), float(point[1]))
     else:
@@ -115,6 +187,19 @@ def smooth_point(state, point):
 
 
 def detect_shake(state, landmarks, now):
+    """
+    Detects whether the recent open-hand palm motion forms a shake gesture intended to clear the canvas.
+    
+    Appends the current palm center (mapped to canvas coordinates) with timestamp into state.shake_positions and evaluates recent samples for mostly-horizontal, back-and-forth or sweeping motion within a short time window. If the hand is not open, the stored samples are cleared. The function respects the configured SHAKE_CLEAR_COOLDOWN (it does not update last_clear_time itself).
+    
+    Parameters:
+        state (HandState): Mutable drawing/gesture state holding the shake sample deque and cooldown timestamps.
+        landmarks: Hand landmarks from the detector used to compute the palm center.
+        now (float): Current time in seconds.
+    
+    Returns:
+        True if the motion qualifies as a shake/erase gesture and the cooldown allows clearing, False otherwise.
+    """
     if not is_open_hand(landmarks):
         state.shake_positions.clear()
         return False
@@ -155,6 +240,15 @@ def detect_shake(state, landmarks, now):
 
 
 def find_model_path():
+    """
+    Locate the hand landmarker model file and return its filesystem path.
+    
+    Returns:
+        model_path (Path): Path to the found model file.
+    
+    Raises:
+        FileNotFoundError: If the model file cannot be found in the script directory or under ~/Documents/Codex.
+    """
     project_model = Path(__file__).with_name(MODEL_FILE)
     if project_model.exists():
         return project_model
@@ -170,6 +264,13 @@ def find_model_path():
 
 
 def draw_hand_overlay(preview, landmarks):
+    """
+    Draws the hand skeleton and landmark points onto the provided preview image in-place.
+    
+    Parameters:
+        preview (numpy.ndarray): BGR image array to draw onto; modified in-place. Expected shape (H, W, ...).
+        landmarks (Iterable): Sequence of landmark objects with normalized `.x` and `.y` coordinates in [0, 1]; index order must match the hand-landmark indexing used by the caller.
+    """
     height, width = preview.shape[:2]
     points = [(int(point.x * width), int(point.y * height)) for point in landmarks]
 
@@ -181,6 +282,15 @@ def draw_hand_overlay(preview, landmarks):
 
 
 def draw_status(canvas, drawing, tracking, clear_flash_until):
+    """
+    Render a short status message onto the provided canvas reflecting current tracking, drawing, and clear-flash state.
+    
+    Parameters:
+        canvas (ndarray): BGR image on which to draw the status text (modified in place).
+        drawing (bool): True when a drawing stroke is currently being made.
+        tracking (bool): True when a hand is currently detected/tracked.
+        clear_flash_until (float): Epoch time (seconds) until which the "cleared" message should be shown.
+    """
     now = time.time()
     if now < clear_flash_until:
         text = "cleared"
@@ -208,6 +318,14 @@ def draw_status(canvas, drawing, tracking, clear_flash_until):
 
 
 def add_preview(canvas, frame, hand_landmarks=None):
+    """
+    Place a resized camera preview into the top-right corner of the main canvas and optionally overlay hand landmarks.
+    
+    Parameters:
+        canvas (ndarray): The drawing canvas image onto which the preview will be copied.
+        frame (ndarray): The current camera frame to be resized for the preview.
+        hand_landmarks (iterable or None): Optional hand landmark collection (as returned by the hand landmarker); if provided, a hand skeleton is drawn on the preview before compositing.
+    """
     preview = cv2.resize(frame, (PREVIEW_WIDTH, PREVIEW_HEIGHT))
     if hand_landmarks is not None:
         draw_hand_overlay(preview, hand_landmarks)
@@ -225,6 +343,19 @@ def add_preview(canvas, frame, hand_landmarks=None):
 
 
 def main():
+    """
+    Start the camera, run the MediaPipe hand landmarker in video mode, and provide an interactive index-finger drawing canvas with preview and gesture controls.
+    
+    This function opens the configured camera, initializes the hand landmarker and a persistent drawing layer, and enters a frame loop that:
+    - detects a single hand and maps the index-tip to canvas coordinates with smoothing,
+    - draws continuous strokes while the index-finger drawing pose is held,
+    - clears the canvas when an open-hand shake gesture is detected or when the user presses "c",
+    - displays a preview inset with the hand overlay and a status message, and
+    - exits when the user presses "q" or Esc or when the camera feed ends.
+    
+    Raises:
+        RuntimeError: If the camera cannot be opened (suggests checking camera permissions or CAMERA_INDEX).
+    """
     capture = cv2.VideoCapture(CAMERA_INDEX)
     if not capture.isOpened():
         raise RuntimeError("Could not open the camera. Check camera permissions or CAMERA_INDEX.")
